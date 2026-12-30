@@ -1,0 +1,260 @@
+# Copyright © SixtyFPS GmbH <info@slint.dev>
+# SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-4.0
+
+name: Verify
+
+on:
+    push:
+        branches: ["verify/slint-elide", "verify/elide-wrapped"]
+
+permissions:
+    contents: read
+
+concurrency:
+    group: verify-${{ github.ref }}
+    cancel-in-progress: true
+
+env:
+    BASE: 1c70a2ec4787f7a3e8f278faa15f2637b70807b1
+    RUSTFLAGS: -D warnings
+    CARGO_INCREMENTAL: false
+    CARGO_PROFILE_DEV_DEBUG: 0
+    RUST_BACKTRACE: 1
+    SLINT_NO_QT: 1
+
+defaults:
+    run:
+        shell: bash
+
+jobs:
+    autofix:
+        name: autofix, lints, clippy
+        runs-on: ubuntu-24.04
+        timeout-minutes: 90
+        env:
+            CARGO_BUILD_WARNINGS: deny
+        steps:
+            - name: Maximize build space
+              run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+            - uses: actions/checkout@v7
+            - uses: ./.github/actions/setup-autofix-tools
+            - run: rustup toolchain install stable-x86_64-unknown-linux-gnu --profile default
+            # First, because the REUSE check wants a clean checkout.
+            - name: Run lints
+              run: mise run --force 'ci:autofix:lint'
+            - name: Run fixes
+              if: ${{ !cancelled() }}
+              env:
+                  SLINT_SKIP_PNPM_DEDUPE: true
+              run: mise run --force 'ci:autofix:fix'
+            - name: Print the autofix diff
+              if: ${{ !cancelled() }}
+              run: |
+                  git status --short
+                  git diff --exit-code
+            - name: Spell check the changed files
+              if: ${{ !cancelled() }}
+              run: |
+                  git fetch --depth 1 origin "$BASE"
+                  git diff --name-only --diff-filter=d "$BASE" HEAD -- ':!.github/workflows/verify.yaml' > "$RUNNER_TEMP/files"
+                  cat "$RUNNER_TEMP/files"
+                  grep -vE '\.(png|json)$' "$RUNNER_TEMP/files" | xargs mise exec -- pnpm exec cspell lint --no-progress
+            - uses: ./.github/actions/install-linux-dependencies
+              if: ${{ !cancelled() }}
+              with:
+                  extra-packages: clang
+            - uses: ./.github/actions/setup-rust
+              if: ${{ !cancelled() }}
+              with:
+                  components: clippy
+                  save_if: true
+            - name: Clippy, root workspace
+              if: ${{ !cancelled() }}
+              run: >-
+                  cargo clippy --locked --all-features --workspace
+                  --exclude slint-node --exclude slint-cpp --exclude slint-python -- -D warnings
+            - name: Clippy, tests workspace
+              if: ${{ !cancelled() }}
+              run: >-
+                  cargo clippy --locked --all-features --workspace --manifest-path tests/Cargo.toml
+                  --exclude test-driver-nodejs --exclude test-driver-cpp --exclude test-driver-python
+                  --exclude bapp -- -D warnings
+
+    unit:
+        name: unit tests, no_std
+        runs-on: ubuntu-24.04
+        timeout-minutes: 90
+        steps:
+            - name: Maximize build space
+              run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+            - uses: actions/checkout@v7
+            - uses: ./.github/actions/install-linux-dependencies
+              with:
+                  extra-packages: clang
+            - uses: ./.github/actions/setup-rust
+              with:
+                  target: thumbv6m-none-eabi
+                  save_if: true
+            - name: Tests of the crates
+              run: >-
+                  cargo test --locked --all-features
+                  -p i-slint-common -p i-slint-core -p i-slint-compiler -p i-slint-renderer-software
+            - name: Build for a microcontroller
+              if: ${{ !cancelled() }}
+              env:
+                  RUSTFLAGS: ""
+              run: >-
+                  cargo check --target=thumbv6m-none-eabi --manifest-path demos/Cargo.toml -p printerdemo_mcu
+                  --no-default-features --features=mcu-board-support/pico-st7789 --release
+
+    drivers:
+        name: interpreter, rust, cpp drivers
+        runs-on: ubuntu-24.04
+        timeout-minutes: 90
+        env:
+            SLINT_STYLE: fluent
+            SLINT_TEST_STYLES: fluent
+        steps:
+            - name: Maximize build space
+              run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+            - uses: actions/checkout@v7
+            - uses: ./.github/actions/install-linux-dependencies
+              with:
+                  extra-packages: clang
+            - uses: ./.github/actions/setup-rust
+              with:
+                  save_if: true
+            - name: Interpreter driver, all cases
+              run: cargo test --locked --manifest-path tests/Cargo.toml -p test-driver-interpreter
+            - name: Rust driver, text cases
+              if: ${{ !cancelled() }}
+              env:
+                  SLINT_TEST_FILTER: text
+              run: cargo test --locked --manifest-path tests/Cargo.toml -p test-driver-rust --all-features
+            - name: C++ driver, text cases
+              if: ${{ !cancelled() }}
+              env:
+                  SLINT_TEST_FILTER: text
+              run: cargo test --locked --manifest-path tests/Cargo.toml -p test-driver-cpp
+            - name: Snippets in the documentation
+              if: ${{ !cancelled() }}
+              run: cargo test --locked --manifest-path tests/Cargo.toml -p doctests
+
+    screenshots:
+        name: screenshots (${{ matrix.os }})
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-24.04, macos-15]
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 90
+        env:
+            SLINT_TEST_REQUIRE_WGPU: 1
+            MACOSX_DEPLOYMENT_TARGET: "11.0"
+        steps:
+            - name: Maximize build space
+              if: runner.os == 'Linux'
+              run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+            - uses: actions/checkout@v7
+            - uses: ./.github/actions/install-linux-dependencies
+              with:
+                  extra-packages: clang mesa-vulkan-drivers
+            - uses: ./.github/actions/install-skia-dependencies
+            - uses: ./.github/actions/setup-rust
+              with:
+                  save_if: true
+            - name: Compare all screenshots, and write the ones that differ
+              id: compare
+              env:
+                  SLINT_CREATE_SCREENSHOTS: 1
+              run: cargo test --locked --manifest-path tests/Cargo.toml -p test-driver-screenshots --all-features --no-fail-fast
+            - name: Collect new and changed references
+              if: ${{ !cancelled() }}
+              run: |
+                  git status --short tests/screenshots/references
+                  mkdir -p "$RUNNER_TEMP/refs"
+                  git status --porcelain --untracked-files=all tests/screenshots/references | cut -c4- > "$RUNNER_TEMP/list"
+                  if grep -q '\.png$' "$RUNNER_TEMP/list"; then
+                      cargo install --locked oxipng
+                      grep '\.png$' "$RUNNER_TEMP/list" | tr '\n' '\0' | xargs -0 oxipng -o max --strip all
+                  fi
+                  while read -r file; do
+                      mkdir -p "$RUNNER_TEMP/refs/$(dirname "$file")"
+                      cp "$file" "$RUNNER_TEMP/refs/$file"
+                  done < "$RUNNER_TEMP/list"
+                  cp /tmp/anyrender-*.png "$RUNNER_TEMP/refs/" 2>/dev/null || true
+            - uses: actions/upload-artifact@v7
+              if: ${{ !cancelled() }}
+              with:
+                  name: references-${{ matrix.os }}
+                  path: ${{ runner.temp }}/refs
+                  if-no-files-found: ignore
+
+    without_the_fix:
+        name: new tests fail without the change
+        runs-on: ubuntu-24.04
+        timeout-minutes: 90
+        env:
+            # The changed copies of the sources below have unused code.
+            RUSTFLAGS: ""
+            CARGO_TERM_COLOR: never
+        steps:
+            - name: Maximize build space
+              run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet
+            - uses: actions/checkout@v7
+            - uses: ./.github/actions/install-linux-dependencies
+              with:
+                  extra-packages: clang mesa-vulkan-drivers valgrind
+            - uses: ./.github/actions/setup-rust
+              with:
+                  save_if: true
+            - name: Pictures and instruction counts with the change
+              run: |
+                  git fetch --depth 1 origin "$BASE"
+                  cp .github/verify/elide_clip_dump.rs internal/renderers/software/tests/
+                  # Elide all of the 500 texts of the benchmark, and draw them.
+                  sed -i 's/mod(i, 7) == 0 ? elide : clip/elide/; s/const HEIGHT: usize = 8;/const HEIGHT: usize = 4000;/' internal/core/benches/font_query.rs
+                  git diff --stat
+                  cat > "$RUNNER_TEMP/measure.sh" <<'END'
+                  set -eo pipefail
+                  bin=$(cargo bench --locked -p i-slint-core --features shared-parley --bench font_query --no-run --message-format=json \
+                      | jq -r 'select(.target.name? == "font_query" and .executable != null) | .executable' | tail -1)
+                  for path in parley legacy; do
+                      for phase in first_frame relayout retext; do
+                          if [ "$path" = legacy ]; then export SLINT_SOFTWARE_RENDERER_PARLEY_DISABLED=1; else unset SLINT_SOFTWARE_RENDERER_PARLEY_DISABLED; fi
+                          count=$(valgrind --tool=callgrind --callgrind-out-file=/dev/null --collect-atstart=no \
+                              --toggle-collect="*phase_$phase*" "$bin" 2>&1 | sed -n 's/.*Collected : *\([0-9]*\).*/\1/p')
+                          echo "$path $phase $count"
+                      done
+                  done
+                  END
+                  ELIDE_DUMP=$RUNNER_TEMP/new.txt cargo test --locked -p i-slint-renderer-software --test elide_clip_dump
+                  bash "$RUNNER_TEMP/measure.sh" > "$RUNNER_TEMP/after"
+            - name: The same with the sources of upstream
+              if: ${{ !cancelled() }}
+              run: |
+                  git checkout "$BASE" -- internal/common internal/compiler internal/core/items internal/core/textlayout internal/core/textlayout.rs
+                  git diff --cached --stat
+                  ELIDE_DUMP=$RUNNER_TEMP/old.txt cargo test --locked -p i-slint-renderer-software --test elide_clip_dump
+                  bash "$RUNNER_TEMP/measure.sh" > "$RUNNER_TEMP/before"
+            - name: "clip and elide draw the same pictures as before"
+              if: ${{ !cancelled() }}
+              run: |
+                  wc -l "$RUNNER_TEMP/old.txt" "$RUNNER_TEMP/new.txt"
+                  test -s "$RUNNER_TEMP/old.txt"
+                  cmp "$RUNNER_TEMP/old.txt" "$RUNNER_TEMP/new.txt" && echo "identical"
+            - name: "elide takes as many instructions as before"
+              if: ${{ !cancelled() }}
+              run: |
+                  paste -d' ' "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" \
+                      | awk '{ d = ($6 - $3) * 100 / $3; printf "%-7s %-12s before %12d  after %12d  %+.2f %%\n", $1, $2, $3, $6, d; if (d > 1) bad = 1 } END { exit bad || NR != 6 }'
+            - name: The new slint case with the sources of upstream has to fail
+              if: ${{ !cancelled() }}
+              env:
+                  SLINT_TEST_FILTER: elide_min_width
+              run: |
+                  if cargo test --locked --manifest-path tests/Cargo.toml -p test-driver-interpreter > "$RUNNER_TEMP/log" 2>&1; then
+                      cat "$RUNNER_TEMP/log"; echo "::error::passes without the change"; exit 1
+                  fi
+                  grep -E "elide-(start|middle)|FAILED|test result" "$RUNNER_TEMP/log" | head -20
+                  grep -q "elide-start" "$RUNNER_TEMP/log"
